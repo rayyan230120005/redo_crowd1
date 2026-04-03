@@ -4,11 +4,16 @@
 #   LEFT/MAIN  — camera view with heatmap + force arrows overlaid
 #   BOTTOM-RIGHT corner — bird's-eye top-down panel with its own heatmap + arrows
 #
-# Calibration flow (for top-down view):
-#   1. Click "Capture Frame" to freeze the current frame
-#   2. Click 4 points on the frozen frame (TL→TR→BR→BL of any floor rectangle)
-#   3. Click "Apply Calibration" — the top-down view activates immediately
-#   4. Click "Reset Calibration" at any time to redo
+# Calibration flow:
+#   AUTO  (TOPVIEW_AUTO_CALIBRATE=True in config.py):
+#       Top-down view activates immediately at startup. No user action needed.
+#       The entire camera frame is used as the ground reference rectangle.
+#
+#   MANUAL (TOPVIEW_AUTO_CALIBRATE=False in config.py):
+#       1. Click "Capture Frame" to freeze the current frame
+#       2. Click 4 points on the frozen frame (TL→TR→BR→BL of any floor rectangle)
+#       3. Click "Apply Calibration" — the top-down view activates immediately
+#       4. Click "Reset Calibration" at any time to redo
 
 import cv2
 import time
@@ -22,7 +27,7 @@ import gradio as gr
 
 from config import (
     FRAME_WIDTH, FRAME_HEIGHT, FRAME_SKIP,
-    TOPVIEW_WIDTH, TOPVIEW_HEIGHT,
+    TOPVIEW_WIDTH, TOPVIEW_HEIGHT, TOPVIEW_AUTO_CALIBRATE,
     OUTPUT_DIR, GRADIO_PORT, GRADIO_SHARE,
     DEFAULT_SHOW_HEATMAP, DEFAULT_SHOW_GRID_OVERLAY, DEFAULT_SHOW_BOXES,
     DEFAULT_SHOW_ANCHORS, DEFAULT_SHOW_STATS, DEFAULT_SHOW_FORCES,
@@ -48,11 +53,19 @@ heatmap_gen  = HeatmapGenerator()
 force_calc   = ForceFieldCalculator()
 topview      = TopViewTransformer()
 
+# ── Auto-calibration — the two new lines ──────────────────────────────────
+# If TOPVIEW_AUTO_CALIBRATE is True, we set the homography right now using
+# the full camera frame corners. This means the bird's-eye panel is active
+# from the very first frame — no user clicks required. The entire scene area
+# becomes visible in the top-down panel immediately.
+if TOPVIEW_AUTO_CALIBRATE:
+    topview.auto_calibrate()
+
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# Shared state for calibration (modified by UI callbacks)
+# Shared state for manual calibration (modified by UI callbacks)
 _calibration_points: list = []
-_frozen_frame: np.ndarray | None = None   # frame captured for calibration clicks
+_frozen_frame = None   # frame captured for calibration clicks
 
 
 # ── Source helpers ─────────────────────────────────────────────────────────
@@ -92,11 +105,12 @@ def stream_video(source_input, show_heatmap, show_grid, show_boxes,
     """
     Generator that yields (annotated_frame_rgb, status_str) per frame.
 
-    Step 4 additions over Step 3:
-      - force_result = force_calc.compute(heatmap_result['normalised'])
-      - topview warped frame + top-down density + top-down force field
-      - draw_force_arrows() on camera view
-      - draw_topdown_panel() composited into bottom-right corner
+    The pipeline per frame is:
+      detect → density → heatmap → force field (camera view)
+                                 → warp frame  → top-down density
+                                               → top-down heatmap
+                                               → top-down force field
+      then render all layers in order onto the annotated frame.
     """
     global _frozen_frame
 
@@ -114,7 +128,7 @@ def stream_video(source_input, show_heatmap, show_grid, show_boxes,
     last_force_result   = force_calc.compute(last_heatmap_result['normalised'])
     last_stats          = density_calc.get_density_stats(last_density_result)
 
-    # Top-down state
+    # Top-down state — initialised to a black canvas until first warp
     last_topview_bgr     = np.zeros((TOPVIEW_HEIGHT, TOPVIEW_WIDTH, 3), dtype=np.uint8)
     last_topview_heatmap = None
     last_topview_force   = None
@@ -134,7 +148,7 @@ def stream_video(source_input, show_heatmap, show_grid, show_boxes,
         fps_frame_count += 1
         frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
 
-        # Store latest frame for calibration capture
+        # Store latest frame so the calibration "Capture Frame" button works
         _frozen_frame = frame.copy()
 
         # ── Analysis pipeline (every N frames) ────────────────────────────
@@ -144,34 +158,43 @@ def stream_video(source_input, show_heatmap, show_grid, show_boxes,
             last_stats          = density_calc.get_density_stats(last_density_result)
             last_heatmap_result = heatmap_gen.generate(last_density_result['count_grid'])
 
-            # Step 4a: force field on camera-view density
+            # Camera-view force field
             last_force_result = force_calc.compute(last_heatmap_result['normalised'])
 
-            # Step 4b: top-down view + its own density + force field
+            # Top-down view — warp the frame, then run the full pipeline on it.
+            # When auto-calibrated, topview.calibrated is True from startup so
+            # this branch runs immediately on the very first detection frame.
             if topview.calibrated:
                 last_topview_bgr = topview.warp_frame(frame)
-                td_anchors       = topview.transform_anchors(last_density_result['anchors'])
-                td_count_grid    = build_topdown_density_grid(td_anchors, GRID_ROWS, GRID_COLS)
-                td_heatmap_res   = heatmap_gen.generate(td_count_grid)
+
+                # Transform anchor points into top-down space and build a
+                # fresh density grid from their new positions
+                td_anchors    = topview.transform_anchors(last_density_result['anchors'])
+                td_count_grid = build_topdown_density_grid(td_anchors, GRID_ROWS, GRID_COLS)
+
+                # Run heatmap + force field on the top-down density grid —
+                # same pipeline as the camera view, different coordinate space
+                td_heatmap_res       = heatmap_gen.generate(td_count_grid)
                 last_topview_heatmap = td_heatmap_res['heatmap_bgr']
                 last_topview_force   = force_calc.compute(td_heatmap_res['normalised'])
             else:
-                last_topview_bgr     = topview.warp_frame(frame)   # shows "uncalibrated" msg
+                # Not yet calibrated — show the "click 4 points" placeholder
+                last_topview_bgr     = topview.warp_frame(frame)
                 last_topview_heatmap = None
                 last_topview_force   = None
 
-        # ── FPS ───────────────────────────────────────────────────────────
+        # ── FPS calculation ───────────────────────────────────────────────
         if fps_frame_count >= 30:
             elapsed         = time.time() - fps_start_time
             fps_display     = fps_frame_count / elapsed
             fps_frame_count = 0
             fps_start_time  = time.time()
 
-        # ── Rendering ─────────────────────────────────────────────────────
+        # ── Rendering — layer order is intentional ────────────────────────
         annotated = frame.copy()
 
-        # Show calibration overlay if in calibration mode
-        if _calibration_points or not topview.calibrated:
+        # Show calibration overlay only during manual calibration
+        if _calibration_points or (not topview.calibrated):
             annotated = topview.draw_calibration_overlay(annotated, _calibration_points)
 
         if show_heatmap:
@@ -190,7 +213,7 @@ def stream_video(source_input, show_heatmap, show_grid, show_boxes,
         if show_forces:
             annotated = draw_force_arrows(annotated, last_force_result, density_calc)
 
-        # Top-down panel (bottom-right corner)
+        # Bird's-eye panel composited into the bottom-right corner
         if show_topview:
             annotated = draw_topdown_panel(
                 annotated,
@@ -200,8 +223,10 @@ def stream_video(source_input, show_heatmap, show_grid, show_boxes,
                 show_heatmap=show_heatmap
             )
 
-        # UI panels (always on top)
-        annotated = draw_count_panel(annotated, last_density_result['total_people'], fps_display)
+        # UI info panels — always rendered on top of everything else
+        annotated = draw_count_panel(
+            annotated, last_density_result['total_people'], fps_display
+        )
         if show_stats:
             annotated = draw_density_stats(annotated, last_stats)
             annotated = draw_force_stats(annotated, last_force_result)
@@ -228,32 +253,32 @@ def capture_frame_for_calibration():
     global _frozen_frame
     if _frozen_frame is None:
         return None, "Start the stream first, then capture a frame."
-    rgb = cv2.cvtColor(_frozen_frame, cv2.COLOR_BGR2RGB)
-    return rgb, "Frame captured. Click 4 points: TL → TR → BR → BL"
+    return cv2.cvtColor(_frozen_frame, cv2.COLOR_BGR2RGB), \
+           "Frame captured. Click 4 points: TL → TR → BR → BL"
 
 
 def add_calibration_point(evt: gr.SelectData):
-    """Called when the user clicks on the captured frame image."""
+    """Called when the user clicks on the captured calibration frame."""
     global _calibration_points
     if len(_calibration_points) >= 4:
-        return (cv2.cvtColor(_frozen_frame, cv2.COLOR_BGR2RGB)
-                if _frozen_frame is not None else None,
-                "Already have 4 points. Click Apply or Reset.")
+        img = cv2.cvtColor(_frozen_frame, cv2.COLOR_BGR2RGB) \
+              if _frozen_frame is not None else None
+        return img, "Already have 4 points. Click Apply or Reset."
 
     x, y = evt.index[0], evt.index[1]
     _calibration_points.append((float(x), float(y)))
 
-    # Draw current state on the frozen frame
-    overlay_frame = _frozen_frame.copy() if _frozen_frame is not None else \
-                    np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
-    overlay_frame = topview.draw_calibration_overlay(overlay_frame, _calibration_points)
+    overlay = _frozen_frame.copy() if _frozen_frame is not None else \
+              np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
+    overlay = topview.draw_calibration_overlay(overlay, _calibration_points)
 
-    n = len(_calibration_points)
-    labels = ["TL","TR","BR","BL"]
-    msg = (f"Point {n}/4 ({labels[n-1]}) at ({int(x)}, {int(y)}). "
-           + (f"Click {labels[n]} next." if n < 4 else "Ready — click Apply Calibration."))
+    n      = len(_calibration_points)
+    labels = ["TL", "TR", "BR", "BL"]
+    msg    = (f"Point {n}/4 ({labels[n-1]}) at ({int(x)}, {int(y)}). "
+              + (f"Click {labels[n]} next." if n < 4
+                 else "Ready — click Apply Calibration."))
 
-    return cv2.cvtColor(overlay_frame, cv2.COLOR_BGR2RGB), msg
+    return cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB), msg
 
 
 def apply_calibration():
@@ -262,14 +287,18 @@ def apply_calibration():
         return f"Need 4 points, have {len(_calibration_points)}. Keep clicking."
     topview.set_source_points(_calibration_points)
     _calibration_points = []
-    return "✅ Calibration applied! Top-down view is now active."
+    return "✅ Manual calibration applied! Top-down view is now active."
 
 
 def reset_calibration():
     global _calibration_points
     _calibration_points = []
+    # If auto-calibrate is on, go back to auto instead of uncalibrated
+    if TOPVIEW_AUTO_CALIBRATE:
+        topview.auto_calibrate()
+        return "🔄 Reset to auto-calibration (full frame view)."
     topview.reset()
-    return "Calibration reset. Capture a new frame and click 4 points."
+    return "🔄 Calibration reset. Capture a new frame and click 4 points."
 
 
 # ── Gradio UI ──────────────────────────────────────────────────────────────
@@ -281,47 +310,51 @@ with gr.Blocks(title="Crowd Management System", theme=gr.themes.Soft()) as demo:
     ### Step 4 — Force Field + Bird's-Eye View
     The system now shows **force vectors** (pressure direction/magnitude per cell)
     and a **top-down bird's-eye view** with its own heatmap and force field.
-    Calibrate the top-down view by clicking 4 ground-plane reference points.
+    The top-down view activates automatically — the entire scene is visible
+    immediately. Use manual calibration for more spatial accuracy if needed.
     """)
 
     with gr.Row():
-        # ── Controls ──────────────────────────────────────────────────────
+        # ── Controls column ───────────────────────────────────────────────
         with gr.Column(scale=1):
-            source_box = gr.Textbox(label="Video Source", value="0",
-                                    placeholder="0 | YouTube URL | rtsp://...")
+            source_box = gr.Textbox(
+                label="Video Source", value="0",
+                placeholder="0 | YouTube URL | rtsp://..."
+            )
 
             gr.Markdown("**Visual layers**")
-            show_heatmap = gr.Checkbox(label="🌡 Heatmap",          value=DEFAULT_SHOW_HEATMAP)
-            show_grid    = gr.Checkbox(label="📊 Discrete grid",     value=DEFAULT_SHOW_GRID_OVERLAY)
-            show_boxes   = gr.Checkbox(label="📦 Person boxes",      value=DEFAULT_SHOW_BOXES)
-            show_anchors = gr.Checkbox(label="📍 Anchor points",     value=DEFAULT_SHOW_ANCHORS)
-            show_forces  = gr.Checkbox(label="➡ Force arrows",       value=DEFAULT_SHOW_FORCES)
-            show_stats   = gr.Checkbox(label="📈 Stats panels",      value=DEFAULT_SHOW_STATS)
-            show_topview = gr.Checkbox(label="🗺 Bird's-eye panel",  value=DEFAULT_SHOW_TOPVIEW)
+            show_heatmap = gr.Checkbox(label="🌡 Heatmap",         value=DEFAULT_SHOW_HEATMAP)
+            show_grid    = gr.Checkbox(label="📊 Discrete grid",    value=DEFAULT_SHOW_GRID_OVERLAY)
+            show_boxes   = gr.Checkbox(label="📦 Person boxes",     value=DEFAULT_SHOW_BOXES)
+            show_anchors = gr.Checkbox(label="📍 Anchor points",    value=DEFAULT_SHOW_ANCHORS)
+            show_forces  = gr.Checkbox(label="➡ Force arrows",      value=DEFAULT_SHOW_FORCES)
+            show_stats   = gr.Checkbox(label="📈 Stats panels",     value=DEFAULT_SHOW_STATS)
+            show_topview = gr.Checkbox(label="🗺 Bird's-eye panel", value=DEFAULT_SHOW_TOPVIEW)
 
             start_btn = gr.Button("▶ Start Stream", variant="primary")
             stop_btn  = gr.Button("⏹ Stop",         variant="stop")
 
-            gr.Markdown("---\n**Top-Down Calibration**")
+            gr.Markdown("---\n**Manual Calibration** *(optional — for precise proportions)*")
             gr.Markdown(
                 "1. Start stream  \n"
                 "2. Click **Capture Frame**  \n"
-                "3. Click 4 corners of a floor rectangle (TL→TR→BR→BL)  \n"
+                "3. Click 4 floor corners (TL→TR→BR→BL)  \n"
                 "4. Click **Apply Calibration**"
             )
             capture_btn = gr.Button("📷 Capture Frame")
             apply_btn   = gr.Button("✅ Apply Calibration", variant="primary")
-            reset_btn   = gr.Button("🔄 Reset Calibration")
+            reset_btn   = gr.Button("🔄 Reset to Auto")
             calib_msg   = gr.Textbox(label="Calibration status", interactive=False)
 
-        # ── Video output ───────────────────────────────────────────────────
+        # ── Video output column ───────────────────────────────────────────
         with gr.Column(scale=3):
-            video_out  = gr.Image(label="Live Feed (camera view + bird's-eye panel)",
-                                  streaming=True, height=540)
+            video_out  = gr.Image(
+                label="Live Feed (camera view + bird's-eye panel)",
+                streaming=True, height=540
+            )
             status_box = gr.Textbox(label="Status", interactive=False, max_lines=1)
 
-            # Calibration frame (shown after capture, hidden otherwise)
-            gr.Markdown("**Calibration frame** — click 4 points below after capturing:")
+            gr.Markdown("**Calibration frame** — click 4 points below if doing manual calibration:")
             calib_frame = gr.Image(label="Click points here", height=360,
                                    interactive=False)
 
@@ -337,8 +370,8 @@ with gr.Blocks(title="Crowd Management System", theme=gr.themes.Soft()) as demo:
                       outputs=[calib_frame, calib_msg])
     calib_frame.select(fn=add_calibration_point,
                        outputs=[calib_frame, calib_msg])
-    apply_btn.click(fn=apply_calibration, outputs=[calib_msg])
-    reset_btn.click(fn=reset_calibration, outputs=[calib_msg])
+    apply_btn.click(fn=apply_calibration,   outputs=[calib_msg])
+    reset_btn.click(fn=reset_calibration,   outputs=[calib_msg])
 
 
 if __name__ == "__main__":
