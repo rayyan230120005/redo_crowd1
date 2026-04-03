@@ -24,8 +24,8 @@ PERSON_CLASS_ID = 0
 # So you get high-quality visuals but fast detection. Win-win.
 
 # What the user sees in the browser
-FRAME_WIDTH  = 1280
-FRAME_HEIGHT = 720
+FRAME_WIDTH  = 640
+FRAME_HEIGHT = 360
 
 # What YOLO actually processes — smaller = much faster
 # 640x360 is the sweet spot: YOLO was trained on 640px images, so this is native
@@ -69,7 +69,7 @@ SAHI_IOU_THRESH = 0.5
 # 0 = every frame (slowest, most accurate)
 # 2 = every 3rd frame (good balance)
 # 4 = every 5th frame (fast, slight lag on sudden crowd changes)
-FRAME_SKIP = 1
+FRAME_SKIP = 2
 
 # ──────────────────────────────────────────────
 # Grid Settings (for Steps 2–5)
