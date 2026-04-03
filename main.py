@@ -1,11 +1,14 @@
-# main.py
-# Entry point for the Crowd Management System — Gradio web UI version
-# Step 2 additions: DensityCalculator is instantiated alongside the detector,
-# and each frame now goes through compute() before being passed to the overlay.
+# main.py — Step 4: Top-Down View + Force Field
 #
-# Usage:
-#   python main.py
-#   Open http://localhost:7860, type a source, click Start Stream.
+# Two panels now render simultaneously:
+#   LEFT/MAIN  — camera view with heatmap + force arrows overlaid
+#   BOTTOM-RIGHT corner — bird's-eye top-down panel with its own heatmap + arrows
+#
+# Calibration flow (for top-down view):
+#   1. Click "Capture Frame" to freeze the current frame
+#   2. Click 4 points on the frozen frame (TL→TR→BR→BL of any floor rectangle)
+#   3. Click "Apply Calibration" — the top-down view activates immediately
+#   4. Click "Reset Calibration" at any time to redo
 
 import cv2
 import time
@@ -19,43 +22,54 @@ import gradio as gr
 
 from config import (
     FRAME_WIDTH, FRAME_HEIGHT, FRAME_SKIP,
-    OUTPUT_DIR, GRADIO_PORT, GRADIO_SHARE
+    TOPVIEW_WIDTH, TOPVIEW_HEIGHT,
+    OUTPUT_DIR, GRADIO_PORT, GRADIO_SHARE,
+    DEFAULT_SHOW_HEATMAP, DEFAULT_SHOW_GRID_OVERLAY, DEFAULT_SHOW_BOXES,
+    DEFAULT_SHOW_ANCHORS, DEFAULT_SHOW_STATS, DEFAULT_SHOW_FORCES,
+    DEFAULT_SHOW_TOPVIEW, GRID_ROWS, GRID_COLS, FORCE_CRITICAL_THRESHOLD
 )
 from detectors.yolo_detector import PersonDetector
 from analysis.density import DensityCalculator
+from analysis.heatmap import HeatmapGenerator
+from analysis.topview import TopViewTransformer, build_topdown_density_grid
+from analysis.force_field import ForceFieldCalculator
 from visualization.overlay import (
-    draw_person_boxes,
-    draw_anchor_points,
-    draw_density_grid,
-    draw_density_stats,
-    draw_count_panel,
-    draw_frame_info,
+    draw_person_boxes, draw_anchor_points, draw_density_grid,
+    draw_density_stats, draw_force_stats, draw_force_arrows,
+    draw_topdown_panel, draw_count_panel, draw_frame_info,
 )
 
 
-# ── Global instances — loaded once at startup ──────────────────────────────
+# ── Global singletons ──────────────────────────────────────────────────────
 print("[Init] Loading YOLO model...")
-detector    = PersonDetector()
-
-print("[Init] Setting up density calculator...")
+detector     = PersonDetector()
 density_calc = DensityCalculator()
+heatmap_gen  = HeatmapGenerator()
+force_calc   = ForceFieldCalculator()
+topview      = TopViewTransformer()
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
+# Shared state for calibration (modified by UI callbacks)
+_calibration_points: list = []
+_frozen_frame: np.ndarray | None = None   # frame captured for calibration clicks
+
+
+# ── Source helpers ─────────────────────────────────────────────────────────
 
 def determine_source(source_input: str):
-    source_input = source_input.strip()
-    if source_input.isdigit():
-        return int(source_input), 'webcam', f'Webcam [{source_input}]'
-    url_lower = source_input.lower()
-    if 'youtube.com' in url_lower or 'youtu.be' in url_lower:
-        return source_input, 'youtube', 'YouTube'
-    if url_lower.startswith('rtsp://'):
-        return source_input, 'rtsp', 'RTSP Camera'
-    return source_input, 'file', 'Video File'
+    s = source_input.strip()
+    if s.isdigit():
+        return int(s), 'webcam', f'Webcam [{s}]'
+    lower = s.lower()
+    if 'youtube.com' in lower or 'youtu.be' in lower:
+        return s, 'youtube', 'YouTube'
+    if lower.startswith('rtsp://'):
+        return s, 'rtsp', 'RTSP Camera'
+    return s, 'file', 'Video File'
 
 
-def open_capture(source, source_type: str) -> cv2.VideoCapture:
+def open_capture(source, source_type: str):
     if source_type == 'webcam':
         from sources.webcam_source import open_webcam_capture
         return open_webcam_capture(camera_index=source)
@@ -63,28 +77,29 @@ def open_capture(source, source_type: str) -> cv2.VideoCapture:
         from sources.youtube_source import open_youtube_capture
         return open_youtube_capture(youtube_url=source)
     else:
-        # Handles RTSP, local files, and any other FFmpeg-compatible source
         cap = cv2.VideoCapture(source)
         if source_type == 'rtsp':
-            # Keep buffer minimal for RTSP — reduces latency from IP cameras
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not cap.isOpened():
-            raise RuntimeError(f"Could not open source: {source}")
+            raise RuntimeError(f"Could not open: {source}")
         return cap
 
 
-def stream_video(source_input: str, show_anchors: bool, show_grid: bool,
-                 show_counts: bool, show_stats: bool):
-    """
-    Generator function that Gradio calls repeatedly to get frames.
-    Each yield pushes (annotated_frame_rgb, status_string) to the browser.
+# ── Main stream generator ──────────────────────────────────────────────────
 
-    The density pipeline adds two steps to the Step 1 loop:
-        1. density_calc.compute(boxes) → density_result dict
-        2. density_calc.get_density_stats(density_result) → stats dict
-    Then the overlay functions consume those dicts to draw the grid/stats.
-    The rest of the loop is identical to Step 1.
+def stream_video(source_input, show_heatmap, show_grid, show_boxes,
+                 show_anchors, show_stats, show_forces, show_topview):
     """
+    Generator that yields (annotated_frame_rgb, status_str) per frame.
+
+    Step 4 additions over Step 3:
+      - force_result = force_calc.compute(heatmap_result['normalised'])
+      - topview warped frame + top-down density + top-down force field
+      - draw_force_arrows() on camera view
+      - draw_topdown_panel() composited into bottom-right corner
+    """
+    global _frozen_frame
+
     try:
         source, source_type, source_label = determine_source(source_input)
         cap = open_capture(source, source_type)
@@ -92,141 +107,243 @@ def stream_video(source_input: str, show_anchors: bool, show_grid: bool,
         yield None, f"❌ Error opening source: {e}"
         return
 
-    frame_number       = 0
-    last_boxes         = []
-    last_density_result = density_calc.compute([])   # empty initial result
-    last_stats         = density_calc.get_density_stats(last_density_result)
-    fps_display        = 0.0
-    fps_start_time     = time.time()
-    fps_frame_count    = 0
+    frame_number        = 0
+    last_boxes          = []
+    last_density_result = density_calc.compute([])
+    last_heatmap_result = heatmap_gen.generate(last_density_result['count_grid'])
+    last_force_result   = force_calc.compute(last_heatmap_result['normalised'])
+    last_stats          = density_calc.get_density_stats(last_density_result)
+
+    # Top-down state
+    last_topview_bgr     = np.zeros((TOPVIEW_HEIGHT, TOPVIEW_WIDTH, 3), dtype=np.uint8)
+    last_topview_heatmap = None
+    last_topview_force   = None
+
+    fps_display     = 0.0
+    fps_start_time  = time.time()
+    fps_frame_count = 0
 
     print(f"[Stream] Started: {source_label}")
 
     while True:
         ret, frame = cap.read()
         if not ret:
-            print("[Stream] Stream ended or read error.")
             break
 
         frame_number    += 1
         fps_frame_count += 1
-
         frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
 
-        # ── Detection + Density (run together every N frames) ──────────────
-        # Density is derived purely from YOLO boxes, so it makes sense to
-        # recompute it only when we have fresh detections — no point running
-        # the density math on stale boxes we already processed last frame.
+        # Store latest frame for calibration capture
+        _frozen_frame = frame.copy()
+
+        # ── Analysis pipeline (every N frames) ────────────────────────────
         if frame_number % (FRAME_SKIP + 1) == 0 or frame_number == 1:
-            last_boxes, _ = detector.detect(frame)
-
-            # Step 2: convert boxes → density grid in one call
+            last_boxes, _       = detector.detect(frame)
             last_density_result = density_calc.compute(last_boxes)
-            last_stats = density_calc.get_density_stats(last_density_result)
+            last_stats          = density_calc.get_density_stats(last_density_result)
+            last_heatmap_result = heatmap_gen.generate(last_density_result['count_grid'])
 
-        # ── FPS calculation ────────────────────────────────────────────────
+            # Step 4a: force field on camera-view density
+            last_force_result = force_calc.compute(last_heatmap_result['normalised'])
+
+            # Step 4b: top-down view + its own density + force field
+            if topview.calibrated:
+                last_topview_bgr = topview.warp_frame(frame)
+                td_anchors       = topview.transform_anchors(last_density_result['anchors'])
+                td_count_grid    = build_topdown_density_grid(td_anchors, GRID_ROWS, GRID_COLS)
+                td_heatmap_res   = heatmap_gen.generate(td_count_grid)
+                last_topview_heatmap = td_heatmap_res['heatmap_bgr']
+                last_topview_force   = force_calc.compute(td_heatmap_res['normalised'])
+            else:
+                last_topview_bgr     = topview.warp_frame(frame)   # shows "uncalibrated" msg
+                last_topview_heatmap = None
+                last_topview_force   = None
+
+        # ── FPS ───────────────────────────────────────────────────────────
         if fps_frame_count >= 30:
-            elapsed     = time.time() - fps_start_time
-            fps_display = fps_frame_count / elapsed
+            elapsed         = time.time() - fps_start_time
+            fps_display     = fps_frame_count / elapsed
             fps_frame_count = 0
             fps_start_time  = time.time()
 
-        # ── Drawing ────────────────────────────────────────────────────────
-        # Order matters: density grid goes first (background layer),
-        # then person boxes on top, then UI panels on top of everything.
+        # ── Rendering ─────────────────────────────────────────────────────
         annotated = frame.copy()
 
+        # Show calibration overlay if in calibration mode
+        if _calibration_points or not topview.calibrated:
+            annotated = topview.draw_calibration_overlay(annotated, _calibration_points)
+
+        if show_heatmap:
+            annotated = heatmap_gen.blend_onto_frame(
+                annotated, last_heatmap_result['heatmap_bgr']
+            )
         if show_grid:
             annotated = draw_density_grid(
                 annotated, last_density_result, density_calc,
-                show_counts=show_counts,
-                show_grid_lines=True
+                show_counts=True, show_grid_lines=True
             )
-
-        annotated = draw_person_boxes(annotated, last_boxes)
-
+        if show_boxes:
+            annotated = draw_person_boxes(annotated, last_boxes)
         if show_anchors:
             annotated = draw_anchor_points(annotated, last_density_result['anchors'])
+        if show_forces:
+            annotated = draw_force_arrows(annotated, last_force_result, density_calc)
 
+        # Top-down panel (bottom-right corner)
+        if show_topview:
+            annotated = draw_topdown_panel(
+                annotated,
+                last_topview_bgr,
+                last_topview_heatmap,
+                last_topview_force if topview.calibrated else None,
+                show_heatmap=show_heatmap
+            )
+
+        # UI panels (always on top)
         annotated = draw_count_panel(annotated, last_density_result['total_people'], fps_display)
-
         if show_stats:
             annotated = draw_density_stats(annotated, last_stats)
-
+            annotated = draw_force_stats(annotated, last_force_result)
         annotated = draw_frame_info(annotated, frame_number, source_label)
 
-        # BGR → RGB for Gradio/browser
-        annotated_rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
-
-        status = (
+        critical = force_calc.get_critical_cells(last_force_result, FORCE_CRITICAL_THRESHOLD)
+        yield cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), (
             f"▶ {source_label}  |  Frame: {frame_number}  |  "
             f"People: {last_density_result['total_people']}  |  "
-            f"Peak cell: {last_stats['max_density']}  |  "
-            f"Occupied: {last_stats['occupied_cells']}/{last_stats['total_cells']} cells  |  "
+            f"Peak: {last_stats['max_density']}  |  "
+            f"Critical cells: {len(critical)}  |  "
+            f"Net force: {last_force_result['resultant_deg']:.0f}°  |  "
             f"FPS: {fps_display:.1f}"
         )
 
-        yield annotated_rgb, status
-
     cap.release()
-    print(f"[Stream] Finished after {frame_number} frames.")
     yield None, f"✅ Stream ended after {frame_number} frames."
 
 
+# ── Calibration callbacks ──────────────────────────────────────────────────
+
+def capture_frame_for_calibration():
+    """Returns the latest video frame as a Gradio Image for point clicking."""
+    global _frozen_frame
+    if _frozen_frame is None:
+        return None, "Start the stream first, then capture a frame."
+    rgb = cv2.cvtColor(_frozen_frame, cv2.COLOR_BGR2RGB)
+    return rgb, "Frame captured. Click 4 points: TL → TR → BR → BL"
+
+
+def add_calibration_point(evt: gr.SelectData):
+    """Called when the user clicks on the captured frame image."""
+    global _calibration_points
+    if len(_calibration_points) >= 4:
+        return (cv2.cvtColor(_frozen_frame, cv2.COLOR_BGR2RGB)
+                if _frozen_frame is not None else None,
+                "Already have 4 points. Click Apply or Reset.")
+
+    x, y = evt.index[0], evt.index[1]
+    _calibration_points.append((float(x), float(y)))
+
+    # Draw current state on the frozen frame
+    overlay_frame = _frozen_frame.copy() if _frozen_frame is not None else \
+                    np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
+    overlay_frame = topview.draw_calibration_overlay(overlay_frame, _calibration_points)
+
+    n = len(_calibration_points)
+    labels = ["TL","TR","BR","BL"]
+    msg = (f"Point {n}/4 ({labels[n-1]}) at ({int(x)}, {int(y)}). "
+           + (f"Click {labels[n]} next." if n < 4 else "Ready — click Apply Calibration."))
+
+    return cv2.cvtColor(overlay_frame, cv2.COLOR_BGR2RGB), msg
+
+
+def apply_calibration():
+    global _calibration_points
+    if len(_calibration_points) != 4:
+        return f"Need 4 points, have {len(_calibration_points)}. Keep clicking."
+    topview.set_source_points(_calibration_points)
+    _calibration_points = []
+    return "✅ Calibration applied! Top-down view is now active."
+
+
+def reset_calibration():
+    global _calibration_points
+    _calibration_points = []
+    topview.reset()
+    return "Calibration reset. Capture a new frame and click 4 points."
+
+
 # ── Gradio UI ──────────────────────────────────────────────────────────────
+
 with gr.Blocks(title="Crowd Management System", theme=gr.themes.Soft()) as demo:
 
     gr.Markdown("""
     # 🚶 Crowd Management System
-    ### Step 2 — Population Density Grid
-    The camera view is divided into a **16 × 9 grid**. Each cell is colour-coded
-    by how many people are detected inside it:
-    🔵 empty → 🟢 low → 🟡 medium → 🔴 high density.
+    ### Step 4 — Force Field + Bird's-Eye View
+    The system now shows **force vectors** (pressure direction/magnitude per cell)
+    and a **top-down bird's-eye view** with its own heatmap and force field.
+    Calibrate the top-down view by clicking 4 ground-plane reference points.
     """)
 
     with gr.Row():
-        # ── Left column: controls ──────────────────────────────────────────
+        # ── Controls ──────────────────────────────────────────────────────
         with gr.Column(scale=1):
-            source_box = gr.Textbox(
-                label="Video Source",
-                value="0",
-                placeholder="0 for webcam, YouTube URL, or rtsp://...",
-                info="Webcam index, YouTube URL, RTSP stream, or local file path"
-            )
+            source_box = gr.Textbox(label="Video Source", value="0",
+                                    placeholder="0 | YouTube URL | rtsp://...")
 
-            gr.Markdown("**Display options**")
-            show_grid    = gr.Checkbox(label="Show density grid",   value=True)
-            show_counts  = gr.Checkbox(label="Show cell counts",    value=True)
-            show_anchors = gr.Checkbox(label="Show anchor points",  value=False)
-            show_stats   = gr.Checkbox(label="Show stats panel",    value=True)
+            gr.Markdown("**Visual layers**")
+            show_heatmap = gr.Checkbox(label="🌡 Heatmap",          value=DEFAULT_SHOW_HEATMAP)
+            show_grid    = gr.Checkbox(label="📊 Discrete grid",     value=DEFAULT_SHOW_GRID_OVERLAY)
+            show_boxes   = gr.Checkbox(label="📦 Person boxes",      value=DEFAULT_SHOW_BOXES)
+            show_anchors = gr.Checkbox(label="📍 Anchor points",     value=DEFAULT_SHOW_ANCHORS)
+            show_forces  = gr.Checkbox(label="➡ Force arrows",       value=DEFAULT_SHOW_FORCES)
+            show_stats   = gr.Checkbox(label="📈 Stats panels",      value=DEFAULT_SHOW_STATS)
+            show_topview = gr.Checkbox(label="🗺 Bird's-eye panel",  value=DEFAULT_SHOW_TOPVIEW)
 
             start_btn = gr.Button("▶ Start Stream", variant="primary")
-            stop_btn  = gr.Button("⏹ Stop", variant="stop")
+            stop_btn  = gr.Button("⏹ Stop",         variant="stop")
 
-            gr.Markdown("""
-            **Grid legend**
-            - Each cell shows the number of people inside it
-            - Colour: blue=low, green=medium, yellow=high, red=critical
-            - Anchor dots (optional) show foot-position of each person
-            """)
+            gr.Markdown("---\n**Top-Down Calibration**")
+            gr.Markdown(
+                "1. Start stream  \n"
+                "2. Click **Capture Frame**  \n"
+                "3. Click 4 corners of a floor rectangle (TL→TR→BR→BL)  \n"
+                "4. Click **Apply Calibration**"
+            )
+            capture_btn = gr.Button("📷 Capture Frame")
+            apply_btn   = gr.Button("✅ Apply Calibration", variant="primary")
+            reset_btn   = gr.Button("🔄 Reset Calibration")
+            calib_msg   = gr.Textbox(label="Calibration status", interactive=False)
 
-        # ── Right column: video + status ───────────────────────────────────
+        # ── Video output ───────────────────────────────────────────────────
         with gr.Column(scale=3):
-            video_out  = gr.Image(label="Live Feed", streaming=True, height=540)
+            video_out  = gr.Image(label="Live Feed (camera view + bird's-eye panel)",
+                                  streaming=True, height=540)
             status_box = gr.Textbox(label="Status", interactive=False, max_lines=1)
 
+            # Calibration frame (shown after capture, hidden otherwise)
+            gr.Markdown("**Calibration frame** — click 4 points below after capturing:")
+            calib_frame = gr.Image(label="Click points here", height=360,
+                                   interactive=False)
+
+    # ── Event wiring ───────────────────────────────────────────────────────
     start_btn.click(
         fn=stream_video,
-        inputs=[source_box, show_anchors, show_grid, show_counts, show_stats],
+        inputs=[source_box, show_heatmap, show_grid, show_boxes,
+                show_anchors, show_stats, show_forces, show_topview],
         outputs=[video_out, status_box],
         show_progress=False
     )
+    capture_btn.click(fn=capture_frame_for_calibration,
+                      outputs=[calib_frame, calib_msg])
+    calib_frame.select(fn=add_calibration_point,
+                       outputs=[calib_frame, calib_msg])
+    apply_btn.click(fn=apply_calibration, outputs=[calib_msg])
+    reset_btn.click(fn=reset_calibration, outputs=[calib_msg])
 
 
 if __name__ == "__main__":
-    print(f"\n{'='*55}")
-    print(f"  Crowd Management System — Step 2: Density Grid")
+    print(f"\n{'='*60}")
+    print(f"  Crowd Management System — Step 4: Force Field + Top-Down View")
     print(f"  UI at http://localhost:{GRADIO_PORT}")
-    print(f"{'='*55}\n")
-
+    print(f"{'='*60}\n")
     demo.launch(server_port=GRADIO_PORT, share=GRADIO_SHARE, inbrowser=True)
